@@ -1,0 +1,457 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no" />
+  <title>Talkscape</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000;
+    }
+    canvas {
+      position: fixed;
+      inset: 0;
+      display: block;
+    }
+    .hud {
+      position: fixed;
+      left: 12px;
+      top: 12px;
+      color: #ddd;
+      font: 12px/1.4 system-ui, "Apple SD Gothic Neo", -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+    .hud b {
+      color: #fff;
+    }
+  </style>
+</head>
+<body>
+  <!-- 오디오 소스 -->
+  <audio id="snd-subway" src="subway.mp3"></audio>
+  <audio id="snd-truck" src="truck.mp3"></audio>
+
+  <canvas id="cv"></canvas>
+  <div class="hud">
+    <!-- 필요하면 HUD 텍스트 여기에 -->
+  </div>
+
+  <script>
+    (() => {
+      const cvs = document.getElementById('cv');
+      const ctx = cvs.getContext('2d', { alpha: false });
+
+      const sndSubway = document.getElementById('snd-subway');
+      const sndTruck  = document.getElementById('snd-truck');
+
+      let W = 0, H = 0, DPR = Math.min(2, devicePixelRatio || 1);
+      function resize() {
+        W = cvs.width = Math.floor(innerWidth * DPR);
+        H = cvs.height = Math.floor(innerHeight * DPR);
+        cvs.style.width = innerWidth + 'px';
+        cvs.style.height = innerHeight + 'px';
+      }
+      addEventListener('resize', resize, { passive: true });
+      resize();
+
+      // ===== 이미지 에셋 =====
+      const imgBG    = new Image(); imgBG.src    = 'bg.png';
+      const imgSub   = new Image(); imgSub.src   = 'subway.jpeg';
+      const imgTruck = new Image(); imgTruck.src = 'truck.jpeg';
+
+      let assets = 0;
+      [imgBG, imgSub, imgTruck].forEach(im => {
+        im.onload = done;
+        im.onerror = done;
+      });
+      function done() {
+        if (++assets === 3) start();
+      }
+
+      // ===== 유틸 =====
+      const TAU = Math.PI * 2;
+      const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+      const rnd = (a, b) => a + Math.random() * (b - a);
+
+      function drawBackgroundCover(g, image) {
+        const iw = image.width, ih = image.height;
+        const cw = W, ch = H;
+        const ir = iw / ih, cr = cw / ch;
+        let w, h, x, y;
+        if (cr > ir) {
+          w = cw; h = cw / ir; x = 0; y = (ch - h) / 2;
+        } else {
+          h = ch; w = ch * ir; x = (cw - w) / 2; y = 0;
+        }
+        g.drawImage(image, x, y, w, h);
+      }
+
+      function flow(x, y, t) {
+        return {
+          x: Math.sin(0.0006 * x + 0.55 * t) * 12 + Math.cos(0.0008 * y - 0.4 * t) * 8,
+          y: Math.cos(0.0005 * y - 0.5 * t) * 10 + Math.sin(0.0007 * x + 0.35 * t) * 7
+        };
+      }
+
+      // ===== 파티클 (뒤쪽) =====
+      class Particle {
+        constructor(x, y, vx, vy, life, size, color, shape) {
+          Object.assign(this, {
+            x, y, vx, vy, life, size, color, shape,
+            age: 0,
+            rot: rnd(0, TAU),
+            vr: rnd(-1.2, 1.2)
+          });
+        }
+        update(dt, t) {
+          this.age += dt;
+          if (this.age > this.life) return false;
+
+          const f = flow(this.x, this.y, t);
+          this.vy -= 16 * dt;
+          this.vx += f.x * 0.2 * dt;
+          this.vy += f.y * 0.2 * dt;
+
+          this.x += this.vx * dt;
+          this.y += this.vy * dt;
+          this.rot += this.vr * dt;
+
+          if (this.x < -180 || this.x > W + 180 || this.y < -180) return false;
+          return true;
+        }
+        draw(g) {
+          const k = 1 - this.age / this.life;
+          g.globalAlpha = clamp(k * 1.2, 0, 1);
+          g.fillStyle = this.color;
+
+          g.save();
+          g.translate(this.x, this.y);
+          g.rotate(this.rot);
+
+          if (this.shape === 'circle') {
+            g.beginPath();
+            g.arc(0, 0, this.size, 0, TAU);
+            g.fill();
+          } else {
+            const s = this.size * 1.35;
+            g.beginPath();
+            g.moveTo(0, -s);
+            g.lineTo(-0.866 * s, 0.5 * s);
+            g.lineTo(0.866 * s, 0.5 * s);
+            g.closePath();
+            g.fill();
+          }
+
+          g.restore();
+          g.globalAlpha = 1;
+        }
+      }
+
+      // ===== 떠다니는 사진 =====
+      class ImageParticle {
+        constructor(img, targetW, auraColor, auraShape) {
+          this.img = img;
+          this.auraColor = auraColor;
+          this.auraShape = auraShape;
+
+          const baseW = targetW * 0.8;
+          const ratio = baseW / img.width;
+          this.w = baseW * DPR;
+          this.h = img.height * ratio * DPR;
+
+          this.x = rnd(this.w * 0.6, W - this.w * 0.6);
+          this.y = H - rnd(12, 30) * DPR;
+
+          // 모션
+          this.vx = rnd(-80, 80);
+          this.vy = rnd(-240, -180);
+          this.rot = rnd(-0.10, 0.10);
+          this.vr = rnd(-0.22, 0.22);
+
+          // 주변 입자
+          this.emitAcc = 0;
+          this.coreR = Math.min(this.w, this.h) * 0.22;
+          this.cone = 0.30;
+        }
+        update(dt, t) {
+          const f = flow(this.x, this.y, t);
+          this.vy -= 7 * dt;
+          this.vx += f.x * 0.16 * dt;
+          this.vy += f.y * 0.16 * dt;
+
+          this.x += this.vx * dt;
+          this.y += this.vy * dt;
+          this.rot += this.vr * dt;
+
+          // 파티클 방출
+          this.emitAcc += dt;
+          const rate = 34;
+          while (this.emitAcc > 1 / rate) {
+            this.emitAcc -= 1 / rate;
+
+            const r = Math.sqrt(Math.random()) * this.coreR;
+            const th = rnd(0, TAU);
+            const px = this.x + r * Math.cos(th);
+            const py = this.y + r * Math.sin(th);
+
+            const dx = px - this.x;
+            const dy = py - this.y;
+            const baseAng = Math.atan2(dy, dx);
+            const ang = baseAng + rnd(-this.cone, this.cone);
+            const spd = rnd(130, 190);
+            const size = rnd(3.0, 5.2) * DPR;
+            const life = rnd(2.0, 3.0);
+
+            particles.push(
+              new Particle(
+                px, py,
+                Math.cos(ang) * spd,
+                Math.sin(ang) * spd,
+                life,
+                size,
+                this.auraColor,
+                this.auraShape
+              )
+            );
+          }
+
+          if (this.y < -this.h) return false;
+          return true;
+        }
+        draw(g) {
+          g.save();
+          g.translate(this.x, this.y);
+          g.rotate(this.rot);
+          g.globalAlpha = 0.98;
+          g.drawImage(this.img, -this.w * 0.5, -this.h * 0.5, this.w, this.h);
+          g.restore();
+          g.globalAlpha = 1;
+        }
+      }
+
+      // ===== Web Audio & 파형 (각 사운드 별도 분석, 겹쳐 그림) =====
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      let audioCtx = null;
+      let analyserSub = null;
+      let analyserTruck = null;
+      let dataSub = null;
+      let dataTruck = null;
+      let bufferLenSub = 0;
+      let bufferLenTruck = 0;
+
+      function initAudio() {
+        if (!AudioCtx) return;
+        if (audioCtx) return;
+
+        audioCtx = new AudioCtx();
+
+        analyserSub   = audioCtx.createAnalyser();
+        analyserTruck = audioCtx.createAnalyser();
+        analyserSub.fftSize   = 1024;
+        analyserTruck.fftSize = 1024;
+
+        bufferLenSub   = analyserSub.frequencyBinCount;
+        bufferLenTruck = analyserTruck.frequencyBinCount;
+
+        dataSub   = new Uint8Array(bufferLenSub);
+        dataTruck = new Uint8Array(bufferLenTruck);
+
+        const srcSub   = audioCtx.createMediaElementSource(sndSubway);
+        const srcTruck = audioCtx.createMediaElementSource(sndTruck);
+
+        // 🔊 소리 + 분석을 모두 Web Audio 그래프에서 처리
+        srcSub.connect(analyserSub);
+        analyserSub.connect(audioCtx.destination);
+
+        srcTruck.connect(analyserTruck);
+        analyserTruck.connect(audioCtx.destination);
+      }
+
+      function ensureAudioContext() {
+        if (!AudioCtx) return;
+        if (!audioCtx) initAudio();
+        if (audioCtx && audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+      }
+
+      // twul 느낌 파형 (subway: 위→아래, truck: 아래→위+좌→우 반전)
+      function drawWaveform() {
+        if (!audioCtx || (!analyserSub && !analyserTruck)) return;
+
+        const barCount = Math.max(10, Math.floor(W / (6 * DPR)));
+        const stepX = W / barCount;
+
+        const maxLen = H * 0.7;
+        const minLen = H * 0.1;
+
+        // ---------- SUBWAY: 위 → 아래, 좌 → 우, 초록 ----------
+        if (analyserSub && dataSub) {
+          analyserSub.getByteFrequencyData(dataSub);
+
+          let sum = 0;
+          for (let i = 0; i < bufferLenSub; i++) sum += dataSub[i];
+          if (sum / bufferLenSub > 2) {
+            ctx.save();
+            ctx.lineWidth   = 1 * DPR;
+            ctx.strokeStyle = '#43F81E';
+            ctx.fillStyle   = '#43F81E';
+
+            const baseY     = 0;    // 상단에서 시작
+            const direction = 1;
+            const stepSub   = Math.max(1, Math.floor(bufferLenSub / barCount));
+
+            for (let i = 0; i < barCount; i++) {
+              const idx = i * stepSub;
+              const v   = dataSub[idx] / 255;
+              const len = minLen + (maxLen - minLen) * v;
+
+              const x    = i * stepX;          // 좌 → 우
+              const endY = baseY + len * direction;
+
+              ctx.beginPath();
+              ctx.moveTo(x, baseY);
+              ctx.lineTo(x, endY);
+              ctx.stroke();
+
+              const boxW = 4 * DPR;
+              const boxH = 6 * DPR;
+              ctx.fillRect(x - boxW / 2, endY - boxH / 2, boxW, boxH);
+            }
+            ctx.restore();
+          }
+        }
+
+        // ---------- TRUCK: 아래 → 위, 우 → 좌, 주황 ----------
+        if (analyserTruck && dataTruck) {
+          analyserTruck.getByteFrequencyData(dataTruck);
+
+          let sum2 = 0;
+          for (let i = 0; i < bufferLenTruck; i++) sum2 += dataTruck[i];
+          if (sum2 / bufferLenTruck > 2) {
+            ctx.save();
+            ctx.lineWidth   = 1 * DPR;
+            ctx.strokeStyle = '#FF7300';
+            ctx.fillStyle   = '#FF7300';
+
+            const baseY     = H;   // 하단에서 시작
+            const direction = -1;
+            const stepTruck = Math.max(1, Math.floor(bufferLenTruck / barCount));
+
+            for (let i = 0; i < barCount; i++) {
+              const idx = i * stepTruck;
+              const v   = dataTruck[idx] / 255;
+              const len = minLen + (maxLen - minLen) * v;
+
+              const x    = W - i * stepX;      // 우 → 좌
+              const endY = baseY + len * direction;
+
+              ctx.beginPath();
+              ctx.moveTo(x, baseY);
+              ctx.lineTo(x, endY);
+              ctx.stroke();
+
+              const boxW = 4 * DPR;
+              const boxH = 6 * DPR;
+              ctx.fillRect(x - boxW / 2, endY - boxH / 2, boxW, boxH);
+            }
+            ctx.restore();
+          }
+        }
+      }
+
+      // ===== 메인 루프 =====
+      const TARGET_W = 360;
+      const particles = [];
+      const images = [];
+
+      function spawnPair() {
+        images.push(new ImageParticle(imgSub,   TARGET_W, '#43F81E', 'triangle'));
+        images.push(new ImageParticle(imgTruck, TARGET_W, '#FF7300', 'circle'));
+      }
+
+      let last = 0, tSec = 0, pairAcc = 0;
+
+      function start() {
+        for (let i = 0; i < 2; i++) spawnPair();
+        last = performance.now();
+        loop(last);
+      }
+
+      function loop(now) {
+        requestAnimationFrame(loop);
+        const dt = clamp((now - last) / 1000, 0.008, 0.04);
+        last = now;
+        tSec += dt;
+
+        // 1) 배경
+        drawBackgroundCover(ctx, imgBG);
+
+        // 1.5) 오디오 파형 (배경 위, 입자/사진 아래)
+        drawWaveform();
+
+        // 2) 파티클
+        for (let i = particles.length - 1; i >= 0; i--) {
+          const p = particles[i];
+          if (!p.update(dt, tSec)) particles.splice(i, 1);
+          else p.draw(ctx);
+        }
+
+        // 3) 사진
+        for (let i = images.length - 1; i >= 0; i--) {
+          const it = images[i];
+          if (!it.update(dt, tSec)) images.splice(i, 1);
+          else it.draw(ctx);
+        }
+
+        // 4) 사진 스폰 (초당 0.5쌍)
+        pairAcc += dt;
+        const pairRate = 0.5;
+        while (pairAcc > 1 / pairRate) {
+          pairAcc -= 1 / pairRate;
+          spawnPair();
+        }
+
+        // 비네트
+        const g = ctx.createRadialGradient(
+          W * 0.5, H * 0.92, 0,
+          W * 0.5, H * 0.92, Math.max(W, H) * 0.75
+        );
+        g.addColorStop(0, 'rgba(0,0,0,0)');
+        g.addColorStop(1, 'rgba(0,0,0,0.55)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, W, H);
+      }
+
+      // ===== 클릭: 이미지 히트 → 각 사운드 개별 재생 (동시 재생 가능) =====
+      cvs.addEventListener('click', (e) => {
+        const rect = cvs.getBoundingClientRect();
+        const mx = (e.clientX - rect.left) * DPR;
+        const my = (e.clientY - rect.top) * DPR;
+
+        for (let i = images.length - 1; i >= 0; i--) {
+          const it = images[i];
+          const dx = Math.abs(mx - it.x);
+          const dy = Math.abs(my - it.y);
+
+          if (dx <= it.w * 0.5 && dy <= it.h * 0.5) {
+            ensureAudioContext(); // 크롬용 오디오 언락
+
+            if (it.img === imgSub) {
+              sndSubway.currentTime = 0;
+              sndSubway.play();
+            } else if (it.img === imgTruck) {
+              sndTruck.currentTime = 0;
+              sndTruck.play();
+            }
+            break;
+          }
+        }
+      });
+
+    })();
+  </script>
+</body>
+</html>
